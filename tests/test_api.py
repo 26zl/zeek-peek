@@ -134,3 +134,7 @@ def test_log_ssh_error_returns_502(client, monkeypatch):
     r = client.get("/api/log/conn")
     assert r.status_code == 502
     assert "ssh dead" in r.text
+
+
+def test_log_name_with_trailing_newline_is_rejected(client):
+    assert client.get("/api/log/conn%0A").status_code == 400

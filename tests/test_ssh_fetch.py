@@ -91,3 +91,9 @@ def test_tail_fetch_drops_partial_first_row(monkeypatch):
 
     assert size == len(data)
     assert body == row2
+
+
+def test_log_name_rejects_trailing_newline():
+    assert main.LOG_NAME_RE.match("conn")
+    assert not main.LOG_NAME_RE.match("conn\n")
+    assert not main.FIELD_NAME_RE.match("uid\n")

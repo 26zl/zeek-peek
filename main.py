@@ -103,9 +103,10 @@ KNOWN_LOGS = [
     n.strip() for n in (_env("KNOWN_LOGS", DEFAULT_KNOWN_LOGS) or "").split(",") if n.strip()
 ]
 
-LOG_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+# \Z, not $: "$" also matches before a trailing newline.
+LOG_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}\Z")
 
-FIELD_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]{0,63}$")
+FIELD_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]{0,63}\Z")
 
 # Fields whose Zeek type is set[...] or vector[...].
 DEFAULT_SET_FIELDS = (
@@ -820,7 +821,7 @@ async def api_status() -> JSONResponse:
         "host": f"{SSH_USER or '?'}@{SSH_HOST or '?'}:{SSH_PORT}",
         "log_path": ZEEK_LOG_PATH,
         "known_logs": KNOWN_LOGS,
-        "db": _db_status(),
+        "db": await asyncio.to_thread(_db_status),
     }
     started = time.perf_counter()
     try:
