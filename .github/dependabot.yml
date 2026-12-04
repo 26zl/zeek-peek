@@ -8,6 +8,8 @@ updates:
     groups:
       python-minor-patch:
         patterns: ["*"]
+        # Held back in requirements.txt; its own pull request shows when FastAPI accepts a newer one.
+        exclude-patterns: ["opentelemetry-api"]
         update-types: ["minor", "patch"]
   - package-ecosystem: docker
     directory: /
