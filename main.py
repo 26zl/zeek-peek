@@ -103,9 +103,10 @@ KNOWN_LOGS = [
     n.strip() for n in (_env("KNOWN_LOGS", DEFAULT_KNOWN_LOGS) or "").split(",") if n.strip()
 ]
 
-LOG_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+# \Z, not $: "$" also matches before a trailing newline.
+LOG_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}\Z")
 
-FIELD_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]{0,63}$")
+FIELD_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]{0,63}\Z")
 
 # Fields whose Zeek type is set[...] or vector[...].
 DEFAULT_SET_FIELDS = (
@@ -246,6 +247,13 @@ def _safe_remote_path(log_name: str) -> str:
     return f"{ZEEK_LOG_PATH}/{log_name}.log"
 
 
+def _drop_partial_last_line(body: bytes) -> bytes:
+    """Cut a trailing line that Zeek is still writing, so it is read whole next time."""
+    if not body or body.endswith(b"\n"):
+        return body
+    return body[: body.rfind(b"\n") + 1]
+
+
 def ssh_list_logs() -> list[str]:
     """List `*.log` filenames in the Zeek log directory, via SFTP."""
     with _ssh_lock:
@@ -261,9 +269,10 @@ def ssh_list_logs() -> list[str]:
 
 
 def ssh_fetch_log_blob(log_name: str, tail_bytes: int) -> tuple[str, str, int]:
-    """Return (header_text, body_text, file_size) for a Zeek log via SFTP only.
+    """Return (header_text, body_text, end_offset) for a Zeek log via SFTP only.
 
-    Reads only the last `tail_bytes` when the file grows past that.
+    Reads only the last `tail_bytes` when the file grows past that. `end_offset` is the file
+    size minus a trailing line that was still being written.
     """
     remote_path = _safe_remote_path(log_name)
     tail_bytes = max(1, min(tail_bytes, MAX_TAIL_BYTES))
@@ -303,15 +312,20 @@ def ssh_fetch_log_blob(log_name: str, tail_bytes: int) -> tuple[str, str, int]:
             _close_clients()
             raise SSHError(f"Failed to read {remote_path}: {exc}") from exc
 
+    complete = _drop_partial_last_line(body_bytes)
+    size -= len(body_bytes) - len(complete)
+    body_bytes = complete
     header_text = header_bytes.decode("utf-8", errors="replace")
     body_text = body_bytes.decode("utf-8", errors="replace")
     return header_text, body_text, size
 
 
 def ssh_fetch_log_delta(log_name: str, from_offset: int) -> tuple[str, str, int]:
-    """Return (header_text, body_text, file_size) reading bytes [from_offset, size).
+    """Return (header_text, body_text, end_offset) reading bytes [from_offset, size).
 
-    If the file shrank since `from_offset` (log rotation), reads from byte 0.
+    If the file shrank since `from_offset` (log rotation), reads from byte 0. `end_offset` is the
+    file size minus a trailing line that was still being written, so the next call starts on a
+    line boundary.
     """
     remote_path = _safe_remote_path(log_name)
     with _ssh_lock:
@@ -352,6 +366,9 @@ def ssh_fetch_log_delta(log_name: str, from_offset: int) -> tuple[str, str, int]
             _close_clients()
             raise SSHError(f"Failed to read {remote_path}: {exc}") from exc
 
+    complete = _drop_partial_last_line(body_bytes)
+    size -= len(body_bytes) - len(complete)
+    body_bytes = complete
     return (
         header_bytes.decode("utf-8", errors="replace"),
         body_bytes.decode("utf-8", errors="replace"),
@@ -820,7 +837,7 @@ async def api_status() -> JSONResponse:
         "host": f"{SSH_USER or '?'}@{SSH_HOST or '?'}:{SSH_PORT}",
         "log_path": ZEEK_LOG_PATH,
         "known_logs": KNOWN_LOGS,
-        "db": _db_status(),
+        "db": await asyncio.to_thread(_db_status),
     }
     started = time.perf_counter()
     try:

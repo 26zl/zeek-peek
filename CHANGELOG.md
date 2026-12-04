@@ -24,6 +24,11 @@ and an image at `ghcr.io/26zl/zeek-peek`.
 
 - The status endpoint no longer returns raw exception text when the database
   check fails; the detail goes to the server log instead (#1).
+- A log name or field name ending in a newline no longer passes validation.
+- A row Zeek is still writing at the end of a log is no longer ingested cut off
+  or skipped; the next poll reads it whole.
+- `/api/status` reads the database state off the event loop, so a long ingest
+  no longer stalls every request.
 
 ### Security
 

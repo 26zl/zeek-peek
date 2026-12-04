@@ -91,3 +91,39 @@ def test_tail_fetch_drops_partial_first_row(monkeypatch):
 
     assert size == len(data)
     assert body == row2
+
+
+def test_delta_fetch_leaves_unfinished_last_line_for_next_poll(monkeypatch):
+    header = "#fields\tts\tuid\n"
+    row1 = "1.0\tu1\n"
+    row2 = "2.0\tu2\n"
+    data = (header + row1 + row2 + "3.0\tu").encode()
+    from_offset = len((header + row1).encode())
+
+    monkeypatch.setattr(main, "ZEEK_LOG_PATH", "/logs")
+    monkeypatch.setattr(main, "_get_clients", lambda: (object(), FakeSFTP(data)))
+
+    _, body, end = main.ssh_fetch_log_delta("conn", from_offset)
+
+    assert body == row2
+    assert end == len((header + row1 + row2).encode())
+
+
+def test_tail_fetch_leaves_unfinished_last_line(monkeypatch):
+    header = "#fields\tts\tuid\n"
+    row1 = "1.0\tu1\n"
+    data = (header + row1 + "2.0\tu").encode()
+
+    monkeypatch.setattr(main, "ZEEK_LOG_PATH", "/logs")
+    monkeypatch.setattr(main, "_get_clients", lambda: (object(), FakeSFTP(data)))
+
+    _, body, end = main.ssh_fetch_log_blob("conn", 4096)
+
+    assert body == header + row1
+    assert end == len((header + row1).encode())
+
+
+def test_log_name_rejects_trailing_newline():
+    assert main.LOG_NAME_RE.match("conn")
+    assert not main.LOG_NAME_RE.match("conn\n")
+    assert not main.FIELD_NAME_RE.match("uid\n")
