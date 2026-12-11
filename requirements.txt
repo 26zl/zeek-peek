@@ -3,4 +3,4 @@ uvicorn[standard]==0.55.0
 paramiko==5.1.0
 duckdb==2.0.1
 # FastAPI passes get_logger() arguments by position, which opentelemetry-api 1.46.0 made keyword-only.
-opentelemetry-api==1.45.3
+opentelemetry-api==1.46.1
