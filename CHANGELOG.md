@@ -29,6 +29,17 @@ and an image at `ghcr.io/26zl/zeek-peek`.
   or skipped; the next poll reads it whole.
 - `/api/status` reads the database state off the event loop, so a long ingest
   no longer stalls every request.
+- A sensor that stops answering mid-transfer no longer hangs the API and the
+  ingest worker: reads time out after `SSH_IO_TIMEOUT` (default 30 s) and the
+  connection sends keepalives.
+- The ingest reads at most `INGEST_MAX_DELTA_BYTES` (default 16 MiB) from a log
+  per request and keeps going until it has caught up, so a long backlog after
+  downtime no longer loads the whole file into memory.
+- An unreadable `SSH_KEY_PATH` now fails with a clear error instead of
+  silently falling through to ssh-agent.
+- A timestamp outside the range browsers can display no longer breaks the table.
+- `/api/status` no longer reports the DuckDB file path, and a startup warning is
+  logged when `ALLOWED_HOSTS` contains `*`.
 
 ### Security
 

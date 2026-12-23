@@ -110,3 +110,16 @@ def test_get_clients_backs_off_after_failed_connect(monkeypatch):
     with pytest.raises(main.SSHError, match="recently unreachable"):
         main._get_clients()
     assert len(calls) == 1  # second call short-circuited without reconnecting
+
+
+def test_unparseable_key_raises_instead_of_falling_back_silently(monkeypatch, tmp_path):
+    key = tmp_path / "id_key"
+    key.write_text("not a key")
+    monkeypatch.setattr(main, "SSH_HOST", "h")
+    monkeypatch.setattr(main, "SSH_USER", "u")
+    monkeypatch.setattr(main, "SSH_KEY_PATH", str(key))
+    monkeypatch.setattr(main, "SSH_KEY_PASSPHRASE", None)
+    monkeypatch.setattr(main.paramiko, "SSHClient", lambda: _FakeClient(None))
+
+    with pytest.raises(main.SSHError, match="not a supported private key"):
+        main._build_client()

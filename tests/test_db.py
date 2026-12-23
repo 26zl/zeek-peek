@@ -263,3 +263,48 @@ def test_schema_extension_on_new_field(db_main, monkeypatch):
     assert "new_col" in fields
     assert rows[-1]["new_col"] == "hello"
     assert rows[0]["new_col"] is None  # backfilled NULL on the first row
+
+
+def test_status_does_not_expose_database_path(db_main):
+    assert "path" not in db_main._db_status()
+
+
+def test_ingest_loop_keeps_reading_while_backlog_remains(db_main, monkeypatch):
+    monkeypatch.setattr(db_main, "KNOWN_LOGS", ["conn"])
+    monkeypatch.setattr(db_main, "INGEST_INTERVAL", 60.0)
+    calls: list[str] = []
+
+    def fake_ingest(name: str) -> int:
+        calls.append(name)
+        db_main._ingest_backlog.discard(name)
+        if len(calls) < 3:
+            db_main._ingest_backlog.add(name)
+        return 0
+
+    monkeypatch.setattr(db_main, "db_ingest_one", fake_ingest)
+
+    async def run() -> None:
+        stop = asyncio.Event()
+        task = asyncio.create_task(db_main._ingest_loop(stop))
+        await asyncio.sleep(0.3)
+        stop.set()
+        await task
+
+    asyncio.run(run())
+    assert calls == ["conn", "conn", "conn"]
+
+
+def test_capped_delta_marks_log_as_having_a_backlog(db_main, monkeypatch):
+    header = _fake_log_blob("")[0]
+    monkeypatch.setattr(db_main, "INGEST_MAX_DELTA_BYTES", 20)
+    monkeypatch.setattr(
+        db_main, "ssh_fetch_log_blob", lambda n, t: (header, "1.0\tu1\thttp\t-\n", 14)
+    )
+    monkeypatch.setattr(
+        db_main, "ssh_fetch_log_delta", lambda n, off: (header, "2.0\tu2\thttp\t-\n", off + 14)
+    )
+
+    db_main.db_ingest_one("conn")
+    assert "conn" not in db_main._ingest_backlog
+    db_main.db_ingest_one("conn")
+    assert "conn" in db_main._ingest_backlog

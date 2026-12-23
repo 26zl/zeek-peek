@@ -67,6 +67,7 @@ SSH_KEY_PATH = os.path.expanduser(_env("SSH_KEY_PATH", "") or "")
 SSH_KEY_PASSPHRASE = _env("SSH_KEY_PASSPHRASE")
 SSH_KNOWN_HOSTS = os.path.expanduser(_env("SSH_KNOWN_HOSTS", "") or "")
 SSH_CONNECT_TIMEOUT = _env_num("SSH_CONNECT_TIMEOUT", 10, int)
+SSH_IO_TIMEOUT = _env_num("SSH_IO_TIMEOUT", 30.0, float)
 
 ZEEK_LOG_PATH = (_env("ZEEK_LOG_PATH", "/var/spool/zeek/zeek") or "").rstrip("/")
 
@@ -96,6 +97,7 @@ INGEST_ENABLED = (_env("INGEST_ENABLED", "true") or "").strip().lower() in (
 )
 INGEST_INTERVAL = _env_num("INGEST_INTERVAL", 30.0, float)
 INGEST_TAIL_BYTES = _env_num("INGEST_TAIL_BYTES", 2 * 1024 * 1024, int)
+INGEST_MAX_DELTA_BYTES = _env_num("INGEST_MAX_DELTA_BYTES", 16 * 1024 * 1024, int)
 RETENTION_ROWS = _env_num("RETENTION_ROWS", 500_000, int)
 
 DEFAULT_KNOWN_LOGS = "conn,dns,http,ssl,ssh,dhcp,notice,files"
@@ -179,6 +181,13 @@ def _build_client() -> paramiko.SSHClient:
                 raise SSHError(
                     "SSH key is encrypted; set SSH_KEY_PASSPHRASE or load it into ssh-agent."
                 )
+            if pkey is None:
+                raise SSHError(
+                    "SSH_KEY_PATH is not a supported private key (Ed25519, ECDSA or RSA), "
+                    "or SSH_KEY_PASSPHRASE is wrong."
+                )
+        else:
+            logger.warning("SSH_KEY_PATH does not exist; falling back to ssh-agent")
 
     try:
         client.connect(
@@ -219,7 +228,18 @@ def _get_clients() -> tuple[paramiko.SSHClient, paramiko.SFTPClient]:
         raise SSHError("SSH host recently unreachable; backing off")
     try:
         ssh = _build_client()
-        sftp = ssh.open_sftp()
+        try:
+            sftp = ssh.open_sftp()
+            # A sensor that stops answering mid-transfer must not hold _ssh_lock forever.
+            channel = sftp.get_channel()
+            if channel is not None:
+                channel.settimeout(SSH_IO_TIMEOUT)
+            transport = ssh.get_transport()
+            if transport is not None:
+                transport.set_keepalive(15)
+        except Exception:
+            ssh.close()
+            raise
     except Exception:
         _conn_fail_until = time.time() + min(SSH_CONNECT_TIMEOUT, 5)
         raise
@@ -344,17 +364,19 @@ def ssh_fetch_log_delta(log_name: str, from_offset: int) -> tuple[str, str, int]
                 fh.seek(0)
                 header_bytes = fh.read(min(4096, size))
                 start = from_offset if 0 < from_offset <= size else 0
-                if start >= size:
+                want = max(0, min(size - start, INGEST_MAX_DELTA_BYTES))
+                end = start + want
+                if want == 0:
                     body_bytes = b""
                 elif start == 0:
                     fh.seek(0)
-                    body_bytes = fh.read(size)
+                    body_bytes = fh.read(want)
                 else:
                     # Drop a partial leading row if `start` isn't on a line boundary.
                     fh.seek(start - 1)
                     previous_byte = fh.read(1)
                     fh.seek(start)
-                    body_bytes = fh.read(size - start)
+                    body_bytes = fh.read(want)
                     if previous_byte != b"\n":
                         nl = body_bytes.find(b"\n")
                         body_bytes = body_bytes[nl + 1 :] if nl >= 0 else b""
@@ -367,12 +389,13 @@ def ssh_fetch_log_delta(log_name: str, from_offset: int) -> tuple[str, str, int]
             raise SSHError(f"Failed to read {remote_path}: {exc}") from exc
 
     complete = _drop_partial_last_line(body_bytes)
-    size -= len(body_bytes) - len(complete)
-    body_bytes = complete
+    trimmed_end = end - (len(body_bytes) - len(complete))
+    # A full chunk without a newline would otherwise stall the ingest at the same offset.
+    end = end if trimmed_end <= start and end < size else trimmed_end
     return (
         header_bytes.decode("utf-8", errors="replace"),
-        body_bytes.decode("utf-8", errors="replace"),
-        size,
+        complete.decode("utf-8", errors="replace"),
+        end,
     )
 
 
@@ -479,6 +502,8 @@ _log_cache = _TTLCache(LOG_CACHE_TTL)
 _db_lock = threading.Lock()
 _db: duckdb.DuckDBPyConnection | None = None
 _ingest_task: asyncio.Task[None] | None = None
+# Logs whose last delta hit INGEST_MAX_DELTA_BYTES, so more is waiting on the sensor.
+_ingest_backlog: set[str] = set()
 
 
 def _table_name(log_name: str) -> str:
@@ -588,6 +613,7 @@ def db_ingest_one(log_name: str) -> int:
     if not LOG_NAME_RE.match(log_name):
         raise ValueError(f"Invalid log name: {log_name!r}")
 
+    _ingest_backlog.discard(log_name)
     con = _get_db()
     with _db_lock:
         prior = con.execute(
@@ -613,6 +639,9 @@ def db_ingest_one(log_name: str) -> int:
             # Re-read the whole new file from byte 0.
             header, body, size = ssh_fetch_log_delta(log_name, 0)
             from_offset = 0
+        threshold = INGEST_MAX_DELTA_BYTES - min(65_536, INGEST_MAX_DELTA_BYTES // 2)
+        if size - from_offset >= threshold:
+            _ingest_backlog.add(log_name)
 
     cur_open = _parse_open(header)
     if size == last_size and last_size > 0 and cur_open == prior_open:
@@ -726,7 +755,6 @@ def _db_status() -> dict[str, Any]:
         return {"enabled": False}
     info: dict[str, Any] = {
         "enabled": True,
-        "path": DB_PATH,
         "ingest_enabled": INGEST_ENABLED,
         "ingest_interval": INGEST_INTERVAL,
     }
@@ -753,13 +781,18 @@ async def _ingest_loop(stop: asyncio.Event) -> None:
             if stop.is_set():
                 break
             try:
-                await asyncio.to_thread(db_ingest_one, name)
+                # Keep reading while a capped delta says more is waiting on the sensor.
+                while not stop.is_set():
+                    await asyncio.to_thread(db_ingest_one, name)
+                    if name not in _ingest_backlog:
+                        break
             except FileNotFoundError:
                 continue
             except SSHError as exc:
                 logger.warning("ingest %s: ssh error: %s", name, exc)
             except Exception:
                 logger.exception("ingest %s: unexpected error", name)
+            _ingest_backlog.discard(name)
         # Interruptible sleep: wake immediately on shutdown.
         with suppress(TimeoutError):
             await asyncio.wait_for(stop.wait(), timeout=INGEST_INTERVAL)
@@ -775,6 +808,8 @@ async def lifespan(app: FastAPI):
             "proxy or restrict at the network layer.",
             bind_host,
         )
+    if "*" in ALLOWED_HOSTS:
+        logger.warning("ALLOWED_HOSTS contains '*': the DNS-rebinding Host check is disabled.")
     stop = asyncio.Event()
     if INGEST_ENABLED and DB_PATH:
         _ingest_task = asyncio.create_task(_ingest_loop(stop))
