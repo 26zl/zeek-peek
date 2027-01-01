@@ -1,4 +1,4 @@
-fastapi==0.168.4
+fastapi==0.170.2
 uvicorn[standard]==0.58.0
 paramiko==5.1.0
 duckdb==2.0.1
